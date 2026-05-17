@@ -109,7 +109,7 @@ def run_live_pipeline():
                         print(f"      [⚠] File streaming error encountered: {download_fault}")
                     
                     # Polite human-like pause between clicks to minimize anti-bot triggers
-                    time.sleep(2)
+                    time.sleep(4)
                 
                 # =================================================================
                 # 🔥 ADDED FEATURE 2: NATIVE MULTI-PAGE PAGINATION ROUTING ENGINE
