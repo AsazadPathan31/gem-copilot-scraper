@@ -1,13 +1,14 @@
 import os
 import json
 import pdfplumber
+import requests  # Added to handle network requests to your FastAPI server
 from google import genai
 from google.genai import types
 
 # =====================================================================
 # CONFIGURATION: Paste your free Gemini API Key from AI Studio below
 # =====================================================================
-GEMINI_API_KEY = "AIzaSyARYMvTK-K4XWl1GtIBcCjd4fTmwgJLl6Y"
+GEMINI_API_KEY = ""
 
 # Initialize Google GenAI client
 if GEMINI_API_KEY == "YOUR_GEMINI_API_KEY_HERE" or not GEMINI_API_KEY:
@@ -18,6 +19,7 @@ else:
 
 SOURCE_DIR = "gem_tenders_pool"
 OUTPUT_DIR = "parsed_tenders_data"
+API_URL = "http://127.0.0.1:8000/api/tenders"  # Target backend endpoint routing flag
 
 if not os.path.exists(OUTPUT_DIR):
     os.makedirs(OUTPUT_DIR)
@@ -88,21 +90,47 @@ def parse_bilingual_text_with_gemini(raw_text, file_identifier):
         print(f"[-] Gemini AI parsing fault for {file_identifier}: {e}")
         return None
 
+def fetch_existing_tender_ids():
+    """Fetches already processed tender IDs from the FastAPI database to avoid re-parsing."""
+    try:
+        response = requests.get(API_URL, timeout=10)
+        if response.status_code == 200:
+            # Extract tender_id from the database records
+            return {item.get("tender_id") for item in response.json() if item.get("tender_id")}
+    except Exception as e:
+        print(f"[⚠] Database Connection Check Failed: Assuming database is empty or unreachable. ({e})")
+    return set()
+
 def process_pool():
     if not os.path.exists(SOURCE_DIR):
         print(f"[-] Source directory '{SOURCE_DIR}' not found. Please run your scraper script first.")
         return
 
     pdf_files = [f for f in os.listdir(SOURCE_DIR) if f.endswith('.pdf')]
-    print(f"[+] Identified {len(pdf_files)} tenders in pool. Initializing production Gemini engine...")
+    print(f"[+] Identified {len(pdf_files)} tenders in pool. Fetching synced cloud data...")
+    
+    # NEW BLOCK: Query existing tender IDs from your Supabase DB via FastAPI
+    synced_tender_ids = fetch_existing_tender_ids()
+    if synced_tender_ids:
+        print(f"[+] Found {len(synced_tender_ids)} active entries in your remote database cluster.")
+    
+    print("[+] Initializing production Gemini engine...")
     
     for file in pdf_files:
         full_path = os.path.join(SOURCE_DIR, file)
         base_name = os.path.splitext(file)[0]
         json_output_path = os.path.join(OUTPUT_DIR, f"{base_name}.json")
         
+        # Guardrail 1: Check if local backup JSON file already exists
         if os.path.exists(json_output_path):
-            print(f"  [-] Already parsed data exists for: {file}")
+            print(f"  [-] Local Skip: Data file already exists on disk for: {file}")
+            continue
+            
+        # Guardrail 2: Standardize file name back to Tender ID formatting (e.g., GEM_2026_B_7285853 -> GEM/2026/B/7285853)
+        # This protects against cases where local JSON was deleted but the data is already live in Supabase
+        derived_tender_id = base_name.replace("_", "/")
+        if derived_tender_id in synced_tender_ids:
+            print(f"  [-] Database Skip: {derived_tender_id} is already saved in your cloud PostgreSQL. Skipping.")
             continue
             
         print(f"\n[+] Extracting strings from: {file}")
@@ -116,9 +144,26 @@ def process_pool():
         structured_json = parse_bilingual_text_with_gemini(bilingual_text, file)
         
         if structured_json:
+            # Extra security step: Cross-check the actual ID returned by Gemini against our database list
+            extracted_id = structured_json.get("tender_id")
+            if extracted_id in synced_tender_ids:
+                print(f"    [-] Post-Analysis Skip: AI confirmed {extracted_id} is already inside database.")
+                continue
+
+            # Existing logic: Save the backup file to your local disk
             with open(json_output_path, "w", encoding="utf-8") as out_file:
                 json.dump(structured_json, out_file, indent=4, ensure_ascii=False)
             print(f"    [✔] Saved clean data structure to: {json_output_path}")
+
+            # NEW BLOCK: Automatically push the extracted dataset directly to the database via FastAPI
+            try:
+                api_response = requests.post(API_URL, json=structured_json, timeout=15)
+                if api_response.status_code == 200:
+                    print("    [💾] Production Database Sync: SUCCESS! Record successfully saved in Cloud PostgreSQL.")
+                else:
+                    print(f"    [⚠] Database Sync Warning: {api_response.json().get('detail', 'Unknown handling error')}")
+            except Exception as sync_err:
+                print(f"    [⚠] Database Sync Connection Failed: Could not hit FastAPI interface engine. ({sync_err})")
 
 if __name__ == "__main__":
     process_pool()

@@ -3,8 +3,13 @@ import subprocess
 import sys
 import time
 
+SOURCE_DIR = "gem_tenders_pool"
+
 def run_script(script_name):
-    """Executes a local python script natively using the virtual environment interpreter."""
+    """
+    Executes a local python script natively using the virtual environment interpreter 
+    and guarantees a strict blocking wait until the script fully closes.
+    """
     print(f"\n==================================================================")
     print(f"🚀 PIPELINE ACTIVATION: Launching {script_name}...")
     print(f"==================================================================")
@@ -16,24 +21,21 @@ def run_script(script_name):
     if not os.path.exists(venv_python):
         venv_python = sys.executable
 
-    # Run the target child process
+    # Run the target child process with native stdout pass-through to avoid pipe premature drops
     process = subprocess.Popen(
         [venv_python, script_name],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8"
+        stdout=None,  # Sending directly to terminal console instead of a pipe buffer
+        stderr=None,  # Keeps the console interactive and non-blocking for threads
+        text=True
     )
 
-    # Stream the output line by line directly to your command prompt terminal in real-time
-    while True:
-        output = process.stdout.readline()
-        if output == '' and process.poll() is not None:
-            break
-        if output:
-            print(output.strip())
-            
-    rc = process.poll()
+    # CRITICAL FIX: Explicitly block the entire pipeline execution here.
+    # This loop forces Python to sleep until the process poll registers an official exit.
+    while process.poll() is None:
+        time.sleep(0.5)
+
+    # Final enforcement lock to capture the final exit status code cleanly
+    rc = process.wait()
     return rc
 
 def start_one_click_automation():
@@ -41,6 +43,7 @@ def start_one_click_automation():
     print("🔥 INITIALIZING GEM COPILOT FULL PRODUCTION AUTOMATION ENGINE 🔥")
     
     # 1. Run the Scraper to pull down new PDFs from GeM website
+    # The pipeline WILL freeze completely here until your scraper browser closes down.
     scraper_rc = run_script("gem_scraper.py")
     if scraper_rc != 0:
         print("[-] Pipeline halted: Scraper encountered an error or was forced shut.")
@@ -48,7 +51,21 @@ def start_one_click_automation():
         
     print("\n[+] Step 1 Complete: PDF download cycle processed successfully.")
     
-    # 2. Automatically launch the AI Parser to analyze data and sync to Supabase Cloud
+    # 2. Safety Verification Step: Wait briefly to let Windows flush the file locks
+    print("[⏳] Verifying downloaded files on disk...")
+    time.sleep(2) 
+    
+    if os.path.exists(SOURCE_DIR):
+        pdf_files = [f for f in os.listdir(SOURCE_DIR) if f.endswith('.pdf')]
+        print(f"[✔] File System Check: Identified {len(pdf_files)} target tender documents.")
+        if len(pdf_files) == 0:
+            print("[-] Warning: Scraper exited but no PDFs found. Halted parser invocation.")
+            return
+    else:
+        print(f"[-] Source directory '{SOURCE_DIR}' missing. Halted parser invocation.")
+        return
+    
+    # 3. Automatically launch the AI Parser to analyze data and sync to Supabase Cloud
     parser_rc = run_script("parse_tenders.py")
     if parser_rc != 0:
         print("[-] Pipeline halted: AI parsing layer encountered an execution fault.")
